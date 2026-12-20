@@ -243,4 +243,7 @@ button.adm-row:hover .adm-row-cue { text-decoration-color: var(--ink); }
 .adm-coverage span { color: var(--muted-text); font-size: 13px; }
 .adm-switches { display: grid; gap: 10px; font-size: 14px; }
 .adm-switches label { display: flex; gap: 10px; align-items: center; }
+.adm-switches select, .adm-switches input:not([type='checkbox']) { min-width: 0; padding: 6px 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); font: inherit; }
+.adm-switches input[type='number'] { width: 4.5em; }
+.adm-switches .adm-pill { justify-self: start; }
 @media (max-width: 640px) { .adm-twins dl { grid-template-columns: 1fr; } }

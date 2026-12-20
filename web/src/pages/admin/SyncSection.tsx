@@ -8,21 +8,57 @@ import { Empty, SectionHead, SkeletonRows } from './shared'
 type Run = { id: number; job: string; started_at: string; finished_at: string | null; ok: boolean | null; stats: Record<string, unknown>; error: string | null }
 type Coverage = { synced_events: number; guest_total: number; with_handle: number; coverage: number | null }
 type Settings = Record<'guest_ingest_enabled' | 'luma_full_list_enabled', boolean>
+type Classifier = { enabled: boolean; provider: string; model: string; threshold: number }
 
 const timeFormat = new Intl.DateTimeFormat('es-ES', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Madrid' })
 
-const JOBS: Record<string, string> = { sources: 'Fuentes', discover: 'Descubrimiento', guests: 'Asistentes', retention: 'Retención' }
+const JOBS: Record<string, string> = { sources: 'Fuentes', discover: 'Descubrimiento', guests: 'Asistentes', retention: 'Retención', classify: 'Clasificación' }
 
 const STATS: Record<string, string> = {
   sources: 'fuentes', created: 'nuevos', updated: 'actualizados', canceled: 'cancelados', pending: 'pendientes',
   partial: 'parciales', listed: 'listados', suggested: 'sugerencias', events: 'eventos', stored: 'invitados',
   linked: 'cruzados', frozen: 'congelados', people_deleted: 'personas borradas', runs_deleted: 'ejecuciones borradas',
+  abroad: 'fuera de España', classified: 'clasificadas', tech: 'tech', not_tech: 'no tech', unsure: 'dudosas',
+}
+
+/** Proveedores que entiende supabase/functions/_shared/classifiers/index.ts. */
+const PROVIDERS: Record<string, { label: string; secret: string; model: string }> = {
+  cloudflare: { label: 'Cloudflare Workers AI', secret: 'CLOUDFLARE_ACCOUNT_ID y CLOUDFLARE_API_TOKEN', model: '@cf/cloudflare/clef-flash' },
+  jev: { label: 'Jev (TypeSafe AI)', secret: 'JEV_API_KEY', model: 'jev-1.16.0' },
 }
 
 function summary(stats: Record<string, unknown>) {
-  return Object.entries(stats)
+  const parts = Object.entries(stats)
     .filter(([, value]) => typeof value === 'number' && value > 0)
-    .map(([key, value]) => `${value} ${STATS[key] ?? key}`).join(' · ')
+    .map(([key, value]) => `${value} ${STATS[key] ?? key}`)
+  if (typeof stats.classifier === 'string') parts.push(`clasificador: ${stats.classifier}`)
+  return parts.join(' · ')
+}
+
+function ClassifierSettings({ value, busy, onSave }: { value: Classifier; busy: boolean; onSave: (next: Classifier) => void }) {
+  const [model, setModel] = useState(value.model)
+  const [threshold, setThreshold] = useState(String(Math.round(value.threshold * 100)))
+  const percent = Number(threshold)
+  const valid = model.trim() !== '' && percent > 50 && percent < 100
+  const dirty = model.trim() !== value.model || percent / 100 !== value.threshold
+  return (
+    <div className="adm-switches">
+      <label><input type="checkbox" checked={value.enabled} disabled={busy} onChange={() => onSave({ ...value, enabled: !value.enabled })} /> Clasificar las sugerencias (tech o no)</label>
+      <label>Proveedor
+        <select value={value.provider} disabled={busy} onChange={event => onSave({ ...value, provider: event.target.value, model: PROVIDERS[event.target.value]?.model ?? value.model })}>
+          {Object.entries(PROVIDERS).map(([id, p]) => <option key={id} value={id}>{p.label}</option>)}
+        </select>
+      </label>
+      <label>Modelo <input value={model} onChange={event => setModel(event.target.value)} /></label>
+      <label>Tech desde <input type="number" min={51} max={99} value={threshold} onChange={event => setThreshold(event.target.value)} /> %</label>
+      {dirty && <button type="button" className="adm-pill adm-pill-quiet" disabled={busy || !valid}
+        onClick={() => onSave({ ...value, model: model.trim(), threshold: percent / 100 })}>Guardar</button>}
+      <p className="adm-note">
+        No tech hasta el {100 - (valid ? percent : Math.round(value.threshold * 100))} %; entre medias, dudosa. Solo clasifica: aceptar y descartar
+        sigue siendo tuyo. Necesita {PROVIDERS[value.provider]?.secret ?? 'los secretos del proveedor'} en las Edge Functions.
+      </p>
+    </div>
+  )
 }
 
 export function SyncSection() {
@@ -30,6 +66,7 @@ export function SyncSection() {
   const [runs, setRuns] = useState<Run[] | null>(null)
   const [coverage, setCoverage] = useState<Coverage | null>(null)
   const [settings, setSettings] = useState<Settings | null>(null)
+  const [classifier, setClassifier] = useState<Classifier | null>(null)
   const [loadError, setLoadError] = useState('')
 
   const reload = useCallback(async () => {
@@ -44,7 +81,14 @@ export function SyncSection() {
     if (failed) throw failed
     setRuns(runResult.data as Run[])
     setCoverage(coverageResult.data as Coverage)
-    setSettings(Object.fromEntries((settingResult.data ?? []).map(row => [row.key, row.value === true])) as Settings)
+    const values = Object.fromEntries((settingResult.data ?? []).map(row => [row.key, row.value]))
+    setSettings({ guest_ingest_enabled: values.guest_ingest_enabled === true, luma_full_list_enabled: values.luma_full_list_enabled === true })
+    setClassifier({
+      enabled: values.classifier_enabled === true,
+      provider: typeof values.classifier_provider === 'string' ? values.classifier_provider : 'cloudflare',
+      model: typeof values.classifier_model === 'string' ? values.classifier_model : '',
+      threshold: typeof values.classifier_threshold === 'number' ? values.classifier_threshold : 0.85,
+    })
   }, [])
 
   useEffect(() => { void Promise.resolve().then(reload).catch(err => setLoadError(errorText(err))) }, [reload])
@@ -54,6 +98,13 @@ export function SyncSection() {
     const result = await callFunction<{ errors?: string[] }>(fn, body)
     if (result.errors?.length) throw new Error(`${label}: ${result.errors[0]}`)
   }, `${label}: hecho.`)
+  const saveClassifier = (next: Classifier) => void change(async () => {
+    const rows = { classifier_enabled: next.enabled, classifier_provider: next.provider, classifier_model: next.model, classifier_threshold: next.threshold }
+    for (const [key, value] of Object.entries(rows)) {
+      const { error } = await supabase!.from('app_settings').update({ value }).eq('key', key)
+      if (error) throw error
+    }
+  }, 'Clasificador guardado.')
   const toggle = (key: keyof Settings) => void change(async () => {
     const { error } = await supabase!.from('app_settings').update({ value: !settings?.[key] }).eq('key', key)
     if (error) throw error
@@ -72,7 +123,18 @@ export function SyncSection() {
             <button type="button" className="adm-pill adm-pill-quiet" disabled={busy} onClick={() => launch('sync-guests', {}, 'Asistentes')}>Leer asistentes</button>
             <button type="button" className="adm-pill adm-pill-quiet" disabled={busy} onClick={() => launch('sync-sources', { job: 'discover' }, 'Descubrimiento')}>Descubrir</button>
           </div>
-          <p className="adm-note">Se ejecutan solas: fuentes cada día a las 06:00, asistentes cada hora y descubrimiento los lunes.</p>
+          <p className="adm-note">Se ejecutan solas: fuentes cada día a las 06:00, asistentes cada hora y descubrimiento (32 ciudades de España) los lunes.</p>
+        </section>
+
+        <section>
+          <h2 className="adm-subhead">Clasificador de temas</h2>
+          {classifier && <ClassifierSettings key={`${classifier.model}-${classifier.threshold}`} value={classifier} busy={busy} onSave={saveClassifier} />}
+          {classifier?.enabled && (
+            <div className="adm-actions">
+              <button type="button" className="adm-pill adm-pill-quiet" disabled={busy} onClick={() => launch('sync-sources', { job: 'classify' }, 'Clasificación')}>Clasificar pendientes</button>
+              <button type="button" className="adm-link" disabled={busy} onClick={() => launch('sync-sources', { job: 'classify', all: true }, 'Clasificación')}>Volver a clasificar todas</button>
+            </div>
+          )}
         </section>
 
         <section>

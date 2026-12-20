@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { errorText } from '../../lib/dbError'
 import { supabase } from '../../lib/supabase'
 import { addUrl } from '../../features/sources/api'
@@ -9,12 +9,30 @@ import { Empty, SectionHead } from './shared'
 type Suggestion = {
   id: string; kind: 'luma_calendar' | 'luma_event'; external_id: string; url: string; name: string
   city: string | null; starts_on: string | null; found_via: string
+  tech_score: number | null; classification: { provider?: string; model?: string } | null
 }
+
+type Topic = 'tech' | 'not_tech' | 'unsure' | 'none'
+type Filter = 'all' | Topic
+
+const filterLabels: Record<Filter, string> = { all: 'Todas', tech: 'Tech', unsure: 'Dudosas', not_tech: 'No tech', none: 'Sin clasificar' }
+
+/** Same rule as topicOf() in supabase/functions/_shared/topics.ts. */
+function topicOf(score: number | null, threshold: number): Topic {
+  if (score === null) return 'none'
+  if (score >= threshold) return 'tech'
+  if (score <= 1 - threshold) return 'not_tech'
+  return 'unsure'
+}
+
+const topicTag: Record<Exclude<Topic, 'none'>, string> = { tech: 'Tech', unsure: 'Dudosa', not_tech: 'No tech' }
 
 export function SourcesSection() {
   const { busy, run } = useAdmin()
   const [orgs, setOrgs] = useState<Org[]>([])
   const [suggestions, setSuggestions] = useState<Suggestion[] | null>(null)
+  const [threshold, setThreshold] = useState(0.85)
+  const [filter, setFilter] = useState<Filter>('all')
   const [targets, setTargets] = useState<Record<string, string>>({})
   const [loadError, setLoadError] = useState('')
   // Sube tras cada cambio para que la lista de fuentes recoja las aceptadas aquí.
@@ -23,16 +41,34 @@ export function SourcesSection() {
   const reload = useCallback(async () => {
     const client = supabase
     if (!client) return
-    const [orgResult, suggestionResult] = await Promise.all([
+    const [orgResult, suggestionResult, thresholdResult] = await Promise.all([
       client.from('orgs').select('id, name, logo').order('name'),
-      client.from('import_suggestions').select('id, kind, external_id, url, name, city, starts_on, found_via')
-        .eq('status', 'pending').order('created_at', { ascending: false }).limit(100),
+      client.from('import_suggestions')
+        .select('id, kind, external_id, url, name, city, starts_on, found_via, tech_score, classification')
+        .eq('status', 'pending').order('created_at', { ascending: false }).limit(500),
+      client.from('app_settings').select('value').eq('key', 'classifier_threshold').maybeSingle(),
     ])
-    const failed = orgResult.error || suggestionResult.error
+    const failed = orgResult.error || suggestionResult.error || thresholdResult.error
     if (failed) throw failed
     setOrgs(orgResult.data ?? [])
     setSuggestions(suggestionResult.data ?? [])
+    const value = Number(thresholdResult.data?.value)
+    if (value > 0.5 && value < 1) setThreshold(value)
   }, [])
+
+  const counts = useMemo(() => {
+    const result: Record<Filter, number> = { all: 0, tech: 0, unsure: 0, not_tech: 0, none: 0 }
+    for (const s of suggestions ?? []) {
+      result.all++
+      result[topicOf(s.tech_score, threshold)]++
+    }
+    return result
+  }, [suggestions, threshold])
+
+  // Lo más probablemente tech primero; lo no clasificado, al final.
+  const visible = useMemo(() => (suggestions ?? [])
+    .filter(s => filter === 'all' || topicOf(s.tech_score, threshold) === filter)
+    .sort((a, b) => (b.tech_score ?? -1) - (a.tech_score ?? -1)), [suggestions, filter, threshold])
 
   useEffect(() => { void Promise.resolve().then(reload).catch(err => setLoadError(errorText(err))) }, [reload])
 
@@ -47,17 +83,49 @@ export function SourcesSection() {
       {orgs.length > 0 && <SourceManager key={round} orgs={orgs} admin busy={busy} run={change} />}
 
       <h2 className="adm-subhead">Sugerencias del descubrimiento</h2>
-      <p className="adm-note">Calendarios y eventos de Luma en Madrid y Barcelona que aún no seguimos. Nada se importa hasta que lo aceptas.</p>
-      {!suggestions ? null : !suggestions.length ? <Empty>No hay sugerencias pendientes.</Empty> : (
+      <p className="adm-note">Calendarios y eventos de Luma en España que aún no seguimos. Nada se importa hasta que lo aceptas. Si el clasificador está encendido (Sincronización), cada sugerencia indica si es tech.</p>
+      {!!suggestions?.length && (
+        <div className="adm-filters">
+          <div className="adm-segmented" role="group" aria-label="Tema">
+            {(Object.keys(filterLabels) as Filter[]).map(value => (
+              <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>
+                {filterLabels[value]} {counts[value]}
+              </button>
+            ))}
+          </div>
+          {counts.not_tech > 0 && (
+            <button type="button" className="adm-link" disabled={busy}
+              onClick={() => void change(async () => {
+                const ids = (suggestions ?? []).filter(s => topicOf(s.tech_score, threshold) === 'not_tech').map(s => s.id)
+                for (let i = 0; i < ids.length; i += 100) {
+                  const { error } = await supabase!.from('import_suggestions').update({ status: 'dismissed' })
+                    .in('id', ids.slice(i, i + 100)).eq('status', 'pending')
+                  if (error) throw error
+                }
+              }, `${counts.not_tech} sugerencias no tech descartadas.`)}>Descartar las {counts.not_tech} no tech</button>
+          )}
+        </div>
+      )}
+      {!suggestions ? null : !suggestions.length ? <Empty>No hay sugerencias pendientes.</Empty> : !visible.length ? (
+        <Empty>Ninguna sugerencia en este filtro.</Empty>
+      ) : (
         <ul className="adm-ledger">
-          {suggestions.map(s => (
+          {visible.map(s => {
+            const topic = topicOf(s.tech_score, threshold)
+            return (
             <li key={s.id}>
               <div className="adm-row adm-row-static">
                 <span className="adm-date">{s.kind === 'luma_calendar' ? 'Calendario' : s.starts_on ? formatDate(s.starts_on) : 'Evento'}</span>
                 <span className="adm-row-main">
                   <strong><a href={s.url} target="_blank" rel="noopener noreferrer">{s.name}</a></strong>
-                  <small>{s.city ?? 'Sin ciudad'} · {s.found_via.startsWith('discover:') ? 'descubrimiento de Luma' : s.found_via}</small>
+                  <small>{s.city ?? 'Sin ciudad'} · {s.found_via.startsWith('discover:') ? `descubrimiento de Luma (${s.found_via.slice(9)})` : s.found_via}</small>
                 </span>
+                {topic !== 'none' && (
+                  <span className={`adm-tag${topic === 'tech' ? '' : ' adm-tag-ban'}`}
+                    title={`${Math.round(s.tech_score! * 100)} % tech según ${s.classification?.model ?? s.classification?.provider ?? 'el clasificador'}`}>
+                    {topicTag[topic]} {Math.round(s.tech_score! * 100)} %
+                  </span>
+                )}
                 <span className="adm-suggest-actions">
                   <select aria-label="Organización" value={targetOf(s)} onChange={event => setTargets(t => ({ ...t, [s.id]: event.target.value }))}>
                     {s.kind === 'luma_calendar' && <option value="">Nueva: {s.name}</option>}
@@ -76,7 +144,8 @@ export function SourcesSection() {
                 </span>
               </div>
             </li>
-          ))}
+            )
+          })}
         </ul>
       )}
     </>

@@ -69,6 +69,7 @@ export type LumaCalendar = {
   name: string
   slug?: string | null
   is_personal?: boolean
+  description_short?: string | null
 }
 
 /** One item of a calendar or discovery listing, and the data of /url for an event. */
@@ -138,13 +139,55 @@ async function paginate(path: string, params: Record<string, string>, opts: Requ
 export const calendarEvents = (calendarId: string, { maxPages = 20, deadline = Infinity }: ListOptions = {}) =>
   paginate('calendar/get-items', { calendar_api_id: calendarId, period: 'future' }, { maxPages, deadline })
 
-/** Upcoming events of a Luma city page. */
-export const discoverEvents = (placeId: string, { maxPages = 3, deadline = Infinity }: ListOptions = {}) =>
-  paginate('discover/get-paginated-events', { discover_place_api_id: placeId }, { maxPages, deadline })
+/**
+ * A place to discover events: a Luma city page (only Madrid and Barcelona
+ * have one in Spain) or a point Luma lists the nearby events of. The point
+ * query is undocumented; checked in December 2026, it covers about 60 km and
+ * may reach across a border (San Sebastián returns Biarritz).
+ */
+export type DiscoverPlace =
+  | { city: string; placeId: string }
+  | { city: string; lat: number; lng: number }
 
-export const DISCOVER_PLACES: { id: string; city: string }[] = [
-  { id: 'discplace-03jiEcS4mvwJuDa', city: 'madrid' },
-  { id: 'discplace-WcS4REeayDPXV4n', city: 'barcelona' },
+/** Upcoming events of a Luma city page or around a point. */
+export const discoverEvents = (place: DiscoverPlace, { maxPages = 3, deadline = Infinity }: ListOptions = {}) =>
+  paginate('discover/get-paginated-events', 'placeId' in place
+    ? { discover_place_api_id: place.placeId }
+    : { latitude: String(place.lat), longitude: String(place.lng) }, { maxPages, deadline })
+
+export const DISCOVER_PLACES: DiscoverPlace[] = [
+  { city: 'madrid', placeId: 'discplace-03jiEcS4mvwJuDa' },
+  { city: 'barcelona', placeId: 'discplace-WcS4REeayDPXV4n' },
+  { city: 'valencia', lat: 39.4699, lng: -0.3763 },
+  { city: 'sevilla', lat: 37.3891, lng: -5.9845 },
+  { city: 'malaga', lat: 36.7213, lng: -4.4214 },
+  { city: 'bilbao', lat: 43.263, lng: -2.935 },
+  { city: 'zaragoza', lat: 41.6488, lng: -0.8891 },
+  { city: 'alicante', lat: 38.3452, lng: -0.481 },
+  { city: 'murcia', lat: 37.9922, lng: -1.1307 },
+  { city: 'palma', lat: 39.5696, lng: 2.6502 },
+  { city: 'las-palmas', lat: 28.1235, lng: -15.4363 },
+  { city: 'tenerife', lat: 28.4636, lng: -16.2518 },
+  { city: 'a-coruna', lat: 43.3623, lng: -8.4115 },
+  { city: 'vigo', lat: 42.2406, lng: -8.7207 },
+  { city: 'valladolid', lat: 41.6523, lng: -4.7245 },
+  { city: 'granada', lat: 37.1773, lng: -3.5986 },
+  { city: 'cordoba', lat: 37.8882, lng: -4.7794 },
+  { city: 'san-sebastian', lat: 43.3183, lng: -1.9812 },
+  { city: 'pamplona', lat: 42.8125, lng: -1.6458 },
+  { city: 'oviedo', lat: 43.3619, lng: -5.8494 },
+  { city: 'santander', lat: 43.4623, lng: -3.8099 },
+  { city: 'salamanca', lat: 40.9701, lng: -5.6635 },
+  { city: 'castellon', lat: 39.9864, lng: -0.0513 },
+  { city: 'tarragona', lat: 41.1189, lng: 1.2445 },
+  { city: 'girona', lat: 41.9794, lng: 2.8214 },
+  { city: 'cadiz', lat: 36.5271, lng: -6.2886 },
+  { city: 'badajoz', lat: 38.8794, lng: -6.9707 },
+  { city: 'leon', lat: 42.5987, lng: -5.5671 },
+  { city: 'logrono', lat: 42.4627, lng: -2.445 },
+  { city: 'almeria', lat: 36.834, lng: -2.4637 },
+  { city: 'ibiza', lat: 38.9067, lng: 1.4206 },
+  { city: 'lleida', lat: 41.6176, lng: 0.62 },
 ]
 
 /** A Luma twitter_handle (sometimes a URL or with @) as a valid lowercase X handle. */
