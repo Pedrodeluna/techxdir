@@ -178,6 +178,7 @@ Run these from the repository root.
 | `npm run supabase:start` | Start the local Supabase stack. |
 | `npm run supabase:functions` | Serve the edge functions with hot reload. |
 | `cd supabase/functions && deno task test` | Run the edge function tests (`profile/` and `_shared/`). |
+| `python3 scripts/test-topic-classifier-migration.py` | Apply the topic classifier migration in a disposable PostgreSQL (needs `initdb`, `pg_ctl`, `psql`). |
 | `psql "$DB_URL" -f scripts/seed-local-ingest.sql` | Load fake demo data for the import (a source, two events, three guests, one suggestion). Idempotent. Locally: `docker exec -i supabase_db_techxdir psql -U postgres -d postgres -v ON_ERROR_STOP=1 < scripts/seed-local-ingest.sql`. |
 | `node scripts/luma-mock.mjs` | Serve fake Luma data on port 55399 so add-by-URL, source sync and guest reads work without calling Luma. Set `LUMA_API_BASE=http://host.docker.internal:55399` in `supabase/functions/.env` and restart the functions. It knows `luma.com/demo-ia-madrid`, `luma.com/demo-suggested` and `luma.com/demo-hackathon-agentes`. |
 | `cd web && node --test tests/*.test.ts` | Run the frontend and Vercel function tests. |
@@ -206,10 +207,10 @@ Run these from the repository root.
 | `orgs` | Organizations that run events | Public read. Admins and managers edit the name and logo; only admins create via `create_org` or delete. |
 | `app_admins` | Global admin grants, keyed by profile UUID | Each admin reads only their own grant. Writes are reserved for database operators. |
 | `org_managers` | Who manages each organization | Public read. Managers add and remove managers; an organization always keeps one. |
-| `events` | Events, with dates, city, URL and kind | Public read. Managers create, edit and delete their organization's events. Organizers edit their event. |
+| `events` | Events, with dates, city, URL and kind. `date_provisional` marks a stand-in date the organizer has not confirmed; the agenda shows it as provisional | Public read. Managers create, edit and delete their organization's events. Organizers edit their event. |
 | `profiles` | One row per user, created by a trigger on the first sign-in | Public read. Each user updates only their own row. The X handle cannot change once set. |
 | `event_sources` | Luma calendars and Meetup iCal feeds that feed an organization's events | Managers and admins manage their organization's sources. |
-| `import_suggestions` | Calendars and events found by discovery, waiting for an admin | Admins only. |
+| `import_suggestions` | Calendars and events found by discovery, waiting for an admin, with the classifier's `tech_score` | Admins only. |
 | `external_people` | Luma guests who are not linked to an account ("shadows") | Not readable by clients; exposed through RPCs. |
 | `event_guests` | Guests read from Luma for each event | Not readable by clients; exposed through RPCs. |
 | `suppressed_handles` | X handles that asked not to appear as detected | Not readable by clients. |
@@ -279,7 +280,9 @@ curl http://127.0.0.1:55321/functions/v1/profile \
 Events and attendees are imported automatically. The full design is in [`docs/spec-auto-ingest.md`](docs/spec-auto-ingest.md).
 
 - **Sources.** A Luma calendar or a Meetup group (iCal). Paste its URL in `/admin/fuentes`, or in `/organizaciones` for your own organization. A single Luma event URL enters as a draft to review in `/admin/eventos` ("Por revisar"), where possible duplicates can be merged.
-- **Schedule (`pg_cron`, UTC).** Sources hourly from 04:00 to 07:00 (only those not synced in the last 20 h), discovery on Mondays at 04:30, guests every hour at minute 15 (events not read in the last 6 h), retention on the 1st of each month at 03:00.
+- **Schedule (`pg_cron`, UTC).** Sources hourly from 04:00 to 07:00 (only those not synced in the last 20 h), discovery on Mondays at 04:30, classification of pending suggestions daily at 04:45 (only while the classifier is on), guests every hour at minute 15 (events not read in the last 6 h), retention on the 1st of each month at 03:00.
+- **Discovery.** Reads Luma around 32 Spanish cities (`DISCOVER_PLACES` in `supabase/functions/_shared/luma.ts`: the Madrid and Barcelona city pages, and an undocumented point query elsewhere), drops events outside Spain (cities left unread by the time budget show as `partial` in the run) and stores each new calendar or loose event as a suggestion with what Luma says about it (`details`). Nothing is imported until an admin accepts it; a dismissed suggestion never comes back.
+- **Topic classifier.** Off by default; set it in `/admin/sincronizacion`. Each pending suggestion gets `tech_score`, the probability that it is tech; the verdict (tech, unsure, not tech) comes from `classifier_threshold`, so changing it needs no new calls. It only labels suggestions: accepting and dismissing stay manual. Providers live behind one interface (`_shared/topics.ts`, registry in `_shared/classifiers/index.ts`); the default is Cloudflare's Clef decision model on Workers AI (`@cf/cloudflare/clef-flash`, or `@cf/cloudflare/clef`; `supabase secrets set CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN=...`, a token with Workers AI permission), and Jev (TypeSafe AI) needs `JEV_API_KEY`. Both return class probabilities; chat models such as Llama do not, which is why they are not used. A run stops starting calls 5 s before its deadline and cuts each call's tries to the time left, so what is not classified waits for the next run. "Volver a clasificar todas" classifies one suggestion first and clears the other verdicts only once the provider has answered, so a bad key or model loses none. Only public event metadata is sent, never attendees.
 - **Secrets.** `pg_cron` calls the functions with a shared secret. Store the project URL and the secret in the vault (`vault.create_secret('https://<project>.supabase.co', 'project_url')` and `vault.create_secret('<secret>', 'cron_secret')`) and set the same value for the functions: `supabase secrets set CRON_SECRET=...`.
 - **Auth.** Add the return URL `.../auth/callback**` to the allowed redirect URLs in Supabase Auth.
 - **Guests.** The switch `guest_ingest_enabled` in `app_settings` (also in `/admin/sincronizacion`) turns the reading of Luma's public guest sample on or off.

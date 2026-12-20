@@ -87,6 +87,7 @@ export function fmtRange(e: TechEvent) {
   if (!b) text = `${a.getDate()} ${MONTHS[a.getMonth()]} ${a.getFullYear()}`
   else if (a.getMonth() === b.getMonth()) text = `${a.getDate()}–${b.getDate()} ${MONTHS[a.getMonth()]} ${a.getFullYear()}`
   else text = `${a.getDate()} ${MONTHS[a.getMonth()]} – ${b.getDate()} ${MONTHS[b.getMonth()]} ${b.getFullYear()}`
+  if (e.provisional) text += ' · fecha provisional'
   const weekday = a.toLocaleDateString('es-ES', { weekday: 'long' })
   return { text, days, weekday }
 }
@@ -94,6 +95,7 @@ export function fmtRange(e: TechEvent) {
 export function whenLabel(e: TechEvent) {
   const diff = Math.round((+day(e.date) - +TODAY) / 864e5)
   const end = e.end ? Math.round((+day(e.end) - +TODAY) / 864e5) : diff
+  if (e.provisional && diff > 1) return 'Fecha por confirmar'
   if (diff > 1) return `Dentro de ${diff} días`
   if (diff === 1) return 'Mañana'
   if (diff <= 0 && end >= 0) return 'Hoy'

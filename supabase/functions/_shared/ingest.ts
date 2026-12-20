@@ -6,6 +6,7 @@ import { cityFromText, normalizeCity } from './cities.ts'
 import { type IcalEvent, parseIcal } from './ical.ts'
 import { readItnigCalendar } from './itnig.ts'
 import { calendarEvents, DISCOVER_PLACES, discoverEvents, type LumaEntry, LumaError, lumaConfig, resolve } from './luma.ts'
+import type { SuggestionDetails } from './topics.ts'
 
 export const BUDGET_MS = 110_000
 export const deadlineFrom = (start = Date.now()) => start + BUDGET_MS
@@ -262,50 +263,135 @@ async function refreshLooseEvents(db: SupabaseClient, stats: SyncStats, deadline
   }
 }
 
-/** Weekly discovery on the Luma city pages. Only creates suggestions. */
-export async function discover(db: SupabaseClient, deadline: number) {
-  const stats = { listed: 0, suggested: 0, errors: [] as string[] }
+type SuggestionRow = {
+  kind: 'luma_calendar' | 'luma_event'
+  external_id: string
+  url: string
+  name: string
+  city: string | null
+  starts_on: string | null
+  found_via: string
+  details: SuggestionDetails
+}
+
+const addUnique = (list: string[], value: string | null | undefined, max: number) => {
+  const clean = value?.trim()
+  if (clean && list.length < max && !list.includes(clean)) list.push(clean)
+}
+
+/**
+ * Turns discovery listings into suggestions: an organizer's calendar we do not
+ * follow, or a loose event (no calendar, or a personal one) we do not have.
+ * Events outside Spain are left out. Each suggestion carries what the listing
+ * says about it (calendar description, hosts, upcoming event names), which is
+ * what the topic classifier reads.
+ */
+export function suggestionsFrom(
+  listings: { city: string; entries: LumaEntry[] }[],
+  known: { calendars: Set<string>; events: Set<string> },
+): { rows: SuggestionRow[]; abroad: number } {
+  const rows = new Map<string, SuggestionRow>()
+  let abroad = 0
+  for (const { city, entries } of listings) {
+    for (const entry of entries) {
+      const event = fromLuma(entry)
+      if (event.country && event.country !== 'ES') {
+        abroad++
+        continue
+      }
+      const cal = entry.calendar
+      const hosts = (entry.hosts ?? []).map(host => host.name ?? '')
+      if (cal && !cal.is_personal && cal.slug) {
+        if (known.calendars.has(cal.api_id)) continue
+        const row = rows.get(cal.api_id) ?? {
+          kind: 'luma_calendar', external_id: cal.api_id, url: `https://luma.com/${cal.slug}`, name: cal.name,
+          city: event.city ?? null, starts_on: null, found_via: `discover:${city}`,
+          details: { calendar: { name: cal.name, description: cal.description_short ?? null }, hosts: [], events: [], country: event.country },
+        }
+        for (const host of hosts) addUnique(row.details.hosts!, host, 5)
+        addUnique(row.details.events!, event.name, 8)
+        rows.set(cal.api_id, row)
+      } else if (!cal || cal.is_personal) {
+        if (known.events.has(event.external_id) || rows.has(event.external_id)) continue
+        const details: SuggestionDetails = {
+          calendar: cal ? { name: cal.name, description: cal.description_short ?? null, personal: true } : null,
+          hosts: [], country: event.country,
+        }
+        for (const host of hosts) addUnique(details.hosts!, host, 5)
+        rows.set(event.external_id, {
+          kind: 'luma_event', external_id: event.external_id, url: event.url!, name: event.name,
+          city: event.city ?? null, starts_on: madridDate(new Date(event.starts_at)), found_via: `discover:${city}`, details,
+        })
+      }
+    }
+  }
+  return { rows: [...rows.values()], abroad }
+}
+
+/**
+ * Weekly discovery around the main Spanish cities. Only creates suggestions;
+ * one seen again keeps its status and data, so a dismissed one never comes back.
+ */
+export async function discover(db: SupabaseClient, deadline: number, places = DISCOVER_PLACES) {
+  // places: cities read; partial: cities left unread by the deadline.
+  const stats = { places: 0, partial: 0, listed: 0, suggested: 0, abroad: 0, errors: [] as string[] }
   const [{ data: sources }, { data: known }] = await Promise.all([
     db.from('event_sources').select('external_id').eq('kind', 'luma_calendar'),
     db.from('events').select('external_id').eq('external_kind', 'luma'),
   ])
-  const knownCalendars = new Set((sources ?? []).map(s => s.external_id as string))
-  const knownEvents = new Set((known ?? []).map(e => e.external_id as string))
+  const knownSets = {
+    calendars: new Set((sources ?? []).map(s => s.external_id as string)),
+    events: new Set((known ?? []).map(e => e.external_id as string)),
+  }
 
-  for (const place of DISCOVER_PLACES) {
-    if (Date.now() > deadline) break
-    let entries: LumaEntry[]
+  const listings: { city: string; entries: LumaEntry[] }[] = []
+  for (const [i, place] of places.entries()) {
+    if (Date.now() > deadline) {
+      stats.partial = places.length - i
+      break
+    }
     try {
-      entries = (await discoverEvents(place.id, { deadline })).entries
+      const { entries } = await discoverEvents(place, { deadline })
+      listings.push({ city: place.city, entries })
+      stats.places++
+      stats.listed += entries.length
     } catch (error) {
       stats.errors.push(`${place.city}: ${error instanceof Error ? error.message : error}`)
+    }
+  }
+
+  const { rows, abroad } = suggestionsFrom(listings, knownSets)
+  stats.abroad = abroad
+  for (let i = 0; i < rows.length; i += 100) {
+    const chunk = rows.slice(i, i + 100)
+    const { data: seen, error: seenError } = await db.from('import_suggestions').select('external_id, status, details')
+      .in('external_id', chunk.map(row => row.external_id))
+    if (seenError) {
+      stats.errors.push(seenError.message)
       continue
     }
-    stats.listed += entries.length
-    const rows = []
-    for (const entry of entries) {
-      const cal = entry.calendar
-      const event = fromLuma(entry)
-      if (cal && !cal.is_personal && cal.slug && !knownCalendars.has(cal.api_id)) {
-        knownCalendars.add(cal.api_id)
-        rows.push({ kind: 'luma_calendar', external_id: cal.api_id, url: `https://luma.com/${cal.slug}`,
-          name: cal.name, city: event.city, starts_on: null, found_via: `discover:${place.city}` })
-      } else if ((!cal || cal.is_personal) && !knownEvents.has(event.external_id)) {
-        rows.push({ kind: 'luma_event', external_id: event.external_id, url: event.url!, name: event.name,
-          city: event.city, starts_on: madridDate(new Date(event.starts_at)), found_via: `discover:${place.city}` })
-      }
-    }
-    if (rows.length) {
+    const existing = new Map((seen ?? []).map(row => [row.external_id as string, row]))
+    const fresh = chunk.filter(row => !existing.has(row.external_id))
+    if (fresh.length) {
       const { data, error } = await db.from('import_suggestions')
-        .upsert(rows, { onConflict: 'external_id', ignoreDuplicates: true }).select('id')
+        .upsert(fresh, { onConflict: 'external_id', ignoreDuplicates: true }).select('id')
       if (error) stats.errors.push(error.message)
       else stats.suggested += data?.length ?? 0
+    }
+    // A pending suggestion from before details existed gets them once, so it
+    // can be classified. Nothing else of a known suggestion is touched.
+    for (const row of chunk) {
+      const old = existing.get(row.external_id)
+      if (old?.status !== 'pending' || old.details !== null) continue
+      const { error } = await db.from('import_suggestions').update({ details: row.details })
+        .eq('external_id', row.external_id).is('details', null)
+      if (error) stats.errors.push(error.message)
     }
   }
   return stats
 }
 
-export type Job = 'sources' | 'discover' | 'guests'
+export type Job = 'sources' | 'discover' | 'guests' | 'classify'
 
 export async function startRun(db: SupabaseClient, job: Job): Promise<number | null> {
   const { data } = await db.from('sync_runs').insert({ job }).select('id').single()

@@ -5,7 +5,7 @@ import { DangerZone, Empty, SectionHead, SkeletonRows } from './shared'
 import { editableEvent, formatDate, slugify, slugPattern, useAdmin, type AdminEvent, type Org } from './context'
 
 type When = 'upcoming' | 'past' | 'all' | 'review'
-const COLUMNS = 'id, org_id, name, short, city, starts_on, ends_on, url, kind, color, status, external_kind, duplicate_of, guest_count'
+const COLUMNS = 'id, org_id, name, short, city, starts_on, ends_on, url, kind, color, status, external_kind, duplicate_of, guest_count, date_provisional'
 const whenLabels: Record<When, string> = { upcoming: 'Próximos', past: 'Pasados', all: 'Todos', review: 'Por revisar' }
 const statusLabels = { draft: 'Borrador', canceled: 'Cancelado', merged: 'Fusionado' } as const
 
@@ -104,6 +104,7 @@ export function EventsSection() {
                   <span className="adm-row-main"><strong>{event.name}</strong><small>{orgName.get(event.org_id) ?? event.org_id} · {event.city}</small></span>
                   <span className="adm-tags">
                     {event.external_kind && <span className="adm-tag adm-tag-ban">{{ luma: 'Luma', meetup: 'Meetup', itnig: 'Itnig' }[event.external_kind]}</span>}
+                    {event.date_provisional && <span className="adm-tag">Fecha provisional</span>}
                     {event.status && event.status !== 'published' && <span className="adm-tag">{statusLabels[event.status]}{event.duplicate_of ? ' · duplicado' : ''}</span>}
                   </span>
                   <span className="adm-row-meta">{people} {people === 1 ? 'asistente' : 'asistentes'}</span>
@@ -232,6 +233,10 @@ function EventForm({ event, orgs, busy, onSave, onCancel }: {
       <label className="adm-field"><span>Fin</span>
         <input type="date" min={draft.starts_on || undefined} value={draft.ends_on ?? ''} onChange={e => set({ ends_on: e.target.value || null })} />
         <small>Vacío si dura un día.</small>
+      </label>
+      <label className="adm-check adm-span-2">
+        <input type="checkbox" checked={draft.date_provisional ?? false} onChange={e => set({ date_provisional: e.target.checked })} />
+        Fecha provisional <small>Se muestra como «fecha provisional» hasta que el organizador la confirme.</small>
       </label>
       <label className="adm-field adm-span-2"><span>Web</span>
         <input type="url" value={draft.url ?? ''} onChange={e => set({ url: e.target.value })} placeholder="https://…" aria-invalid={Boolean(problem) || undefined} />
