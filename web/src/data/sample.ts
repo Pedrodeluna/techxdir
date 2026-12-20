@@ -23,6 +23,8 @@ export interface TechEvent {
   color: string
   /** Asistentes según Luma, incluidos los que no tienen X (solo eventos importados) */
   guestCount?: number | null
+  /** La fecha es provisional: el organizador aún no la ha confirmado */
+  provisional?: boolean
 }
 
 export interface Person {

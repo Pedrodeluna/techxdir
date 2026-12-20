@@ -207,7 +207,7 @@ Run these from the repository root.
 | `orgs` | Organizations that run events | Public read. Admins and managers edit the name and logo; only admins create via `create_org` or delete. |
 | `app_admins` | Global admin grants, keyed by profile UUID | Each admin reads only their own grant. Writes are reserved for database operators. |
 | `org_managers` | Who manages each organization | Public read. Managers add and remove managers; an organization always keeps one. |
-| `events` | Events, with dates, city, URL and kind | Public read. Managers create, edit and delete their organization's events. Organizers edit their event. |
+| `events` | Events, with dates, city, URL and kind. `date_provisional` marks a stand-in date the organizer has not confirmed; the agenda shows it as provisional | Public read. Managers create, edit and delete their organization's events. Organizers edit their event. |
 | `profiles` | One row per user, created by a trigger on the first sign-in | Public read. Each user updates only their own row. The X handle cannot change once set. |
 | `event_sources` | Luma calendars and Meetup iCal feeds that feed an organization's events | Managers and admins manage their organization's sources. |
 | `import_suggestions` | Calendars and events found by discovery, waiting for an admin, with the classifier's `tech_score` | Admins only. |
