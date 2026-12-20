@@ -31,6 +31,10 @@ const CITIES: Record<string, string[]> = {
   'Cádiz': ['cádiz', 'cadiz'],
   'Vitoria': ['vitoria', 'vitoria-gasteiz', 'gasteiz'],
   'León': ['león', 'leon'],
+  'Badajoz': ['badajoz'],
+  'Almería': ['almería', 'almeria'],
+  'Ibiza': ['ibiza', 'eivissa'],
+  'Lleida': ['lleida', 'lérida', 'lerida'],
 }
 
 const fold = (s: string) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim()

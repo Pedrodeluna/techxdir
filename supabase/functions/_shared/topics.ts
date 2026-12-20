@@ -36,7 +36,8 @@ export type TopicResult = {
 export interface TopicClassifier {
   readonly provider: string
   readonly model: string
-  classify(subject: Subject): Promise<TopicResult>
+  /** Gives up with OutOfTime rather than run past opts.deadline (epoch ms). */
+  classify(subject: Subject, opts?: { deadline?: number }): Promise<TopicResult>
 }
 
 /**
@@ -53,8 +54,18 @@ export class ClassifierError extends Error {
   }
 }
 
-/** The longest one classify() call may take, retries included (see classifiers/jev.ts). */
-export const MAX_CALL_MS = 40_000
+/**
+ * The run's deadline came before the provider answered. The suggestion is
+ * left for the next run: this is not an error of the provider or the subject.
+ */
+export class OutOfTime extends Error {
+  constructor(label: string) {
+    super(`${label}: out of time`)
+  }
+}
+
+/** A call with less time than this before the deadline is not started. */
+export const MIN_CALL_MS = 5_000
 
 export type Topic = 'tech' | 'not_tech' | 'unsure'
 
@@ -124,6 +135,22 @@ export type ClassifyStats = { classified: number; tech: number; not_tech: number
 
 const CONCURRENCY = 4
 
+type Pending = Subject & { id: string }
+const PENDING_COLUMNS = 'id, kind, name, city, starts_on, details'
+
+/** The pending suggestions that discovery has details for. */
+const pending = (db: SupabaseClient) =>
+  db.from('import_suggestions').select(PENDING_COLUMNS).eq('status', 'pending').not('details', 'is', null)
+
+async function saveVerdict(db: SupabaseClient, id: string, result: TopicResult) {
+  const { error } = await db.from('import_suggestions').update({
+    tech_score: result.tech,
+    classification: { provider: result.provider, model: result.model, raw: result.raw ?? null, usage: result.usage ?? null },
+    classified_at: new Date().toISOString(),
+  }).eq('id', id)
+  if (error) throw new Error(error.message)
+}
+
 /**
  * Clears the verdict of every pending suggestion, e.g. after switching model,
  * so the following runs classify them again, picking up where they stopped.
@@ -137,8 +164,8 @@ export async function resetVerdicts(db: SupabaseClient) {
 
 /**
  * Classifies the pending suggestions that discovery has details for and that
- * have no verdict yet. No call starts unless it can finish before the
- * deadline; an error that would repeat on every suggestion stops the run.
+ * have no verdict yet. Calls stop at the deadline (what is left waits for the
+ * next run); an error that would repeat on every suggestion stops the run.
  */
 export async function classifyPending(
   db: SupabaseClient,
@@ -146,27 +173,22 @@ export async function classifyPending(
   opts: { threshold: number; deadline: number; limit?: number },
 ): Promise<ClassifyStats> {
   const stats: ClassifyStats = { classified: 0, tech: 0, not_tech: 0, unsure: 0, errors: [] }
-  const { data, error } = await db.from('import_suggestions').select('id, kind, name, city, starts_on, details')
-    .eq('status', 'pending').not('details', 'is', null).is('classified_at', null)
+  const { data, error } = await pending(db).is('classified_at', null)
     .order('created_at', { ascending: false }).limit(opts.limit ?? 400)
   if (error) throw new Error(error.message)
 
-  const queue = [...(data ?? [])] as (Subject & { id: string })[]
+  const queue = [...(data ?? [])] as Pending[]
   let stop = false
   const worker = async () => {
     for (let row = queue.shift(); row && !stop; row = queue.shift()) {
-      if (Date.now() + MAX_CALL_MS > opts.deadline) return
+      if (opts.deadline - Date.now() < MIN_CALL_MS) return
       try {
-        const result = await classifier.classify(row)
-        const { error } = await db.from('import_suggestions').update({
-          tech_score: result.tech,
-          classification: { provider: result.provider, model: result.model, raw: result.raw ?? null, usage: result.usage ?? null },
-          classified_at: new Date().toISOString(),
-        }).eq('id', row.id)
-        if (error) throw new Error(error.message)
+        const result = await classifier.classify(row, { deadline: opts.deadline })
+        await saveVerdict(db, row.id, result)
         stats.classified++
         stats[topicOf(result.tech, opts.threshold)]++
       } catch (err) {
+        if (err instanceof OutOfTime) return
         const message = err instanceof Error ? err.message : String(err)
         if (stats.errors.length < 20) stats.errors.push(`${row.name}: ${message}`)
         if (err instanceof ClassifierError && err.fatal) stop = true
@@ -174,5 +196,30 @@ export async function classifyPending(
     }
   }
   await Promise.all(Array.from({ length: CONCURRENCY }, worker))
+  return stats
+}
+
+/**
+ * Classifies every pending suggestion again, e.g. after switching model. One
+ * suggestion is classified first: only when the provider answers are the other
+ * verdicts cleared, so a bad key or an unknown model loses none of them. The
+ * cleared ones are picked up by this run and the next ones, like new ones.
+ */
+export async function reclassifyAll(
+  db: SupabaseClient,
+  classifier: TopicClassifier,
+  opts: { threshold: number; deadline: number; limit?: number },
+): Promise<ClassifyStats> {
+  const { data, error } = await pending(db).order('created_at', { ascending: false }).limit(1)
+  if (error) throw new Error(error.message)
+  const probe = data?.[0] as Pending | undefined
+  if (!probe) return { classified: 0, tech: 0, not_tech: 0, unsure: 0, errors: [] }
+
+  const result = await classifier.classify(probe, { deadline: opts.deadline })
+  await resetVerdicts(db)
+  await saveVerdict(db, probe.id, result)
+  const stats = await classifyPending(db, classifier, opts)
+  stats.classified++
+  stats[topicOf(result.tech, opts.threshold)]++
   return stats
 }

@@ -8,13 +8,13 @@
 // sources of their organizations ("Sincronizar ahora"). Discovery classifies
 // what it found when the classifier is on and time is left; 'classify' does
 // the rest (all: true classifies every pending one again, e.g. after
-// switching model).
+// switching model; the old verdicts stay until the provider has answered).
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2'
 import { authorize, canManage, serviceClient } from '../_shared/auth.ts'
 import { classifierFor } from '../_shared/classifiers/index.ts'
 import { corsHeaders, json } from '../_shared/cors.ts'
 import { deadlineFrom, discover, finishRun, type Job, startRun, syncAll, useSharedLumaPace } from '../_shared/ingest.ts'
-import { classifyPending, type ClassifyStats, readClassifierSettings, resetVerdicts } from '../_shared/topics.ts'
+import { classifyPending, type ClassifyStats, readClassifierSettings, reclassifyAll } from '../_shared/topics.ts'
 
 /** Classifies when the classifier is on. 'skipped' says why it did not run. */
 async function classify(db: SupabaseClient, deadline: number, opts: { all?: boolean; required: boolean }) {
@@ -28,8 +28,8 @@ async function classify(db: SupabaseClient, deadline: number, opts: { all?: bool
     if (opts.required) throw new Error(classifier)
     return { skipped: classifier }
   }
-  if (opts.all) await resetVerdicts(db)
-  return await classifyPending(db, classifier, { threshold: settings.threshold, deadline })
+  const run = opts.all ? reclassifyAll : classifyPending
+  return await run(db, classifier, { threshold: settings.threshold, deadline })
 }
 
 Deno.serve(async req => {

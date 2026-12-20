@@ -1,10 +1,12 @@
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1'
+import type { SupabaseClient } from 'npm:@supabase/supabase-js@2'
 import { classifierFor } from './classifiers/index.ts'
 import { CloudflareClassifier } from './classifiers/cloudflare.ts'
 import { JevClassifier } from './classifiers/jev.ts'
 import { suggestionsFrom } from './ingest.ts'
 import type { LumaEntry } from './luma.ts'
-import { ClassifierError, DEFAULT_SETTINGS, type Subject, subjectState, topicOf } from './topics.ts'
+import { ClassifierError, classifyPending, DEFAULT_SETTINGS, MIN_CALL_MS, OutOfTime, reclassifyAll, type Subject,
+  subjectState, type TopicClassifier, topicOf } from './topics.ts'
 
 const subject: Subject = {
   kind: 'luma_calendar', name: 'Madrid AI Builders', city: 'Madrid', starts_on: null,
@@ -120,6 +122,123 @@ Deno.test('Cloudflare: an answer without a tech probability or a failed call is 
   const error = await assertRejects(() => cloudflare(reply(401, { success: false, errors: [{ code: 10000, message: 'Authentication error' }] }))
     .classify(subject), ClassifierError)
   assert(error.fatal)
+})
+
+Deno.test('Cloudflare: a 200 with success false is fatal, so a run does not repeat it for every suggestion', async () => {
+  const error = await assertRejects(() => cloudflare(reply(200, { success: false, errors: [{ message: 'No such model' }] }))
+    .classify(subject), ClassifierError)
+  assert(error.fatal)
+  assert(error.message.includes('No such model'))
+})
+
+Deno.test('Cloudflare: a model id that could change the URL is refused before calling', async () => {
+  for (const model of ['', ' ', '@cf/cloudflare/clef-flash/', '@cf/../../accounts/x', '@cf/cloudflare/clef?x=1',
+    '@cf/cloudflare/clef flash', 'clef-flash', '@cf/cloudflare/clef#x', '@cf//clef', '@cf/cloudflare/clef..x']) {
+    let called = false
+    const cf = new CloudflareClassifier('acc', 'token', model, 'https://cf.test/client/v4', () => {
+      called = true
+      return Promise.resolve(reply(200, {}))
+    })
+    const error = await assertRejects(() => cf.classify(subject), ClassifierError, undefined, model)
+    assertEquals(error.status, 400)
+    assert(error.fatal)
+    assert(!called, model)
+  }
+})
+
+Deno.test('a provider call never runs past the deadline', async () => {
+  let calls = 0
+  const overloaded = () => {
+    calls++
+    return Promise.resolve(reply(529, 'overloaded', { 'retry-after': '5' }))
+  }
+  const jev = new JevClassifier('key', 'm', 'https://jev.test', overloaded)
+  // No time left: no call at all.
+  await assertRejects(() => jev.classify(subject, { deadline: Date.now() + 500 }), OutOfTime)
+  assertEquals(calls, 0)
+  // Time for one try but not for the 5 s wait and another: the error, without retrying.
+  const error = await assertRejects(() => jev.classify(subject, { deadline: Date.now() + 4_000 }), ClassifierError)
+  assertEquals(error.status, 529)
+  assertEquals(calls, 1)
+})
+
+// ───────── Runs, over an in-memory import_suggestions ─────────
+
+type Row = Record<string, unknown>
+
+/** Enough of supabase-js for topics.ts: select/update with eq, is, not, order and limit. */
+function fakeDb(rows: Row[]) {
+  const from = () => {
+    let patch: Row | null = null
+    let limit = Infinity
+    const filters: ((row: Row) => boolean)[] = []
+    const query = {
+      select: () => query,
+      update: (values: Row) => { patch = values; return query },
+      eq: (key: string, value: unknown) => { filters.push(row => row[key] === value); return query },
+      is: (key: string, value: unknown) => { filters.push(row => (row[key] ?? null) === value); return query },
+      not: (key: string, _op: string, value: unknown) => { filters.push(row => (row[key] ?? null) !== value); return query },
+      order: () => query,
+      limit: (n: number) => { limit = n; return query },
+      then: (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) => {
+        const hit = rows.filter(row => filters.every(f => f(row)))
+        if (patch) hit.forEach(row => Object.assign(row, patch))
+        return Promise.resolve({ data: patch ? null : hit.slice(0, limit), error: null }).then(resolve, reject)
+      },
+    }
+    return query
+  }
+  return { from } as unknown as SupabaseClient
+}
+
+const suggestion = (id: string, tech_score: number | null): Row => ({
+  id, kind: 'luma_calendar', name: id, city: 'Madrid', starts_on: null, status: 'pending', details: subject.details,
+  tech_score, classification: tech_score === null ? null : { model: 'old' },
+  classified_at: tech_score === null ? null : '2026-12-01T00:00:00Z',
+})
+
+const classifierOf = (answer: (s: Subject) => Promise<number>): TopicClassifier & { calls: number } => {
+  const c = {
+    provider: 'test', model: 'new', calls: 0,
+    async classify(s: Subject) {
+      c.calls++
+      return { tech: await answer(s), provider: 'test', model: 'new' }
+    },
+  }
+  return c
+}
+
+const later = () => Date.now() + 60_000
+
+Deno.test('reclassifying all keeps every verdict when the provider fails at once', async () => {
+  const rows = [suggestion('a', 0.9), suggestion('b', 0.1), suggestion('c', null)]
+  const broken = classifierOf(() => Promise.reject(new ClassifierError(401, 'bad key')))
+  await assertRejects(() => reclassifyAll(fakeDb(rows), broken, { threshold: 0.85, deadline: later() }), ClassifierError)
+  assertEquals(rows.map(row => row.tech_score), [0.9, 0.1, null])
+  assertEquals(rows.map(row => (row.classification as { model?: string } | null)?.model ?? null), ['old', 'old', null])
+  assertEquals(broken.calls, 1)
+})
+
+Deno.test('reclassifying all gives every pending suggestion a new verdict', async () => {
+  const rows = [suggestion('a', 0.9), suggestion('b', 0.1), suggestion('c', null), { ...suggestion('d', 0.9), status: 'dismissed' }]
+  const stats = await reclassifyAll(fakeDb(rows), classifierOf(() => Promise.resolve(0.5)),
+    { threshold: 0.85, deadline: later() })
+  assertEquals(stats.classified, 3)
+  assertEquals(stats.unsure, 3)
+  assertEquals(rows.map(row => row.tech_score), [0.5, 0.5, 0.5, 0.9])
+})
+
+Deno.test('classification starts no call without time to finish it, and leaves cut ones for the next run', async () => {
+  const rows = [suggestion('a', null), suggestion('b', null)]
+  const idle = classifierOf(() => Promise.resolve(0.9))
+  const none = await classifyPending(fakeDb(rows), idle, { threshold: 0.85, deadline: Date.now() + MIN_CALL_MS - 100 })
+  assertEquals([none.classified, idle.calls], [0, 0])
+
+  const cut = classifierOf(() => Promise.reject(new OutOfTime('Test')))
+  const stats = await classifyPending(fakeDb(rows), cut, { threshold: 0.85, deadline: later() })
+  assertEquals(stats.classified, 0)
+  assertEquals(stats.errors, [])
+  assertEquals(rows.map(row => row.classified_at), [null, null])
 })
 
 const entry = (id: string, name: string, country: string, calendar: LumaEntry['calendar'], host = 'Ana'): LumaEntry => ({

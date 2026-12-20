@@ -31,9 +31,10 @@ export class JevClassifier implements TopicClassifier {
     }
   }
 
-  async classify(subject: Subject): Promise<TopicResult> {
+  async classify(subject: Subject, opts: { deadline?: number } = {}): Promise<TopicResult> {
     const url = `${this.base.replace(/\/$/, '')}/v1/systemone`
-    const response = await postJson('Jev', url, { 'Authorization': `Bearer ${this.apiKey}` }, this.body(subject), this.fetcher)
+    const response = await postJson('Jev', url, { 'Authorization': `Bearer ${this.apiKey}` }, this.body(subject),
+      this.fetcher, opts.deadline)
     return this.read(response as JevResponse)
   }
 

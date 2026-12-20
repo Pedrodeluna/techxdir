@@ -13,6 +13,9 @@ import { postJson } from './http.ts'
 export const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4'
 export const CLOUDFLARE_DEFAULT_MODEL = '@cf/cloudflare/clef-flash'
 
+/** A Workers AI catalog id such as @cf/cloudflare/clef-flash: it goes in the URL path as is. */
+const MODEL_ID = /^@[a-z0-9-]+(\/[a-z0-9][a-z0-9._-]*)+$/i
+
 type ClefAnswer = { type?: string; choice?: string; confidence?: number; probabilities?: Record<string, number> }
 type ClefResult = { model?: string; answers?: Record<string, ClefAnswer>; usage?: { input_tokens: number; output_tokens: number } }
 type CloudflareResponse = { success?: boolean; errors?: { code?: number; message?: string }[]; result?: ClefResult }
@@ -38,18 +41,25 @@ export class CloudflareClassifier implements TopicClassifier {
     }
   }
 
-  async classify(subject: Subject): Promise<TopicResult> {
-    // The model id goes in the path as is: its slashes are part of the route.
+  async classify(subject: Subject, opts: { deadline?: number } = {}): Promise<TopicResult> {
+    // The model id goes in the path as is: its slashes are part of the route,
+    // so anything that could change the route is refused before calling.
+    if (!MODEL_ID.test(this.model) || this.model.includes('..')) {
+      throw new ClassifierError(400, `Cloudflare: invalid model id "${this.model}" (expected e.g. ${CLOUDFLARE_DEFAULT_MODEL})`)
+    }
     const url = `${this.base.replace(/\/$/, '')}/accounts/${encodeURIComponent(this.accountId)}/ai/run/${this.model}`
     const response = await postJson('Cloudflare', url, { 'Authorization': `Bearer ${this.apiToken}` },
-      this.body(subject), this.fetcher) as CloudflareResponse
+      this.body(subject), this.fetcher, opts.deadline) as CloudflareResponse
     return this.read(response)
   }
 
   private read(response: CloudflareResponse): TopicResult {
+    // A 200 with success: false is Cloudflare refusing the request itself
+    // (model not available, input rejected). Every suggestion is sent in the
+    // same shape, so it would fail the same way for all: stop the run.
     if (response.success === false) {
       const error = response.errors?.map(e => e.message).filter(Boolean).join('; ') || 'unknown error'
-      throw new ClassifierError(502, `Cloudflare: ${error}`)
+      throw new ClassifierError(422, `Cloudflare: ${error}`)
     }
     const result = response.result
     const answer = result?.answers?.topic

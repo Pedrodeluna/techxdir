@@ -1,6 +1,8 @@
 import { assertEquals } from 'jsr:@std/assert@1'
 import { cityFromText, normalizeCity } from './cities.ts'
-import { eventIdBase, fromLuma, madridDate, meetupGroup, shortName } from './ingest.ts'
+import type { SupabaseClient } from 'npm:@supabase/supabase-js@2'
+import { discover, eventIdBase, fromLuma, madridDate, meetupGroup, shortName } from './ingest.ts'
+import { DISCOVER_PLACES, lumaConfig } from './luma.ts'
 
 Deno.test('builds readable event ids', () => {
   assertEquals(eventIdBase('Noche de IA 2026 · Madrid', '2026-03-05T18:30:00Z'), 'noche-de-ia-madrid-26')
@@ -47,4 +49,40 @@ Deno.test('an online Luma event sends no city key', () => {
   const town = fromLuma({ event: { ...base, geo_address_info: { city: 'Villarriba', country_code: 'es' } } })
   assertEquals('city' in JSON.parse(JSON.stringify(online)), false)
   assertEquals(town.city, 'Villarriba')
+})
+
+Deno.test('normalizes the smaller discovery cities', () => {
+  assertEquals(normalizeCity('Almeria'), 'Almería')
+  assertEquals(normalizeCity('Almería, Andalucía'), 'Almería')
+  assertEquals(normalizeCity('Eivissa'), 'Ibiza')
+  assertEquals(normalizeCity('Ibiza'), 'Ibiza')
+  assertEquals(normalizeCity('Lérida'), 'Lleida')
+  assertEquals(normalizeCity('lerida'), 'Lleida')
+  assertEquals(normalizeCity('Badajoz'), 'Badajoz')
+  assertEquals(cityFromText('Calle Mayor 1, 25001 Lleida, Spain'), 'Lleida')
+})
+
+Deno.test('discovery says how many cities it read and how many the deadline left out', async () => {
+  // No suggestions are found, so only the two "what do we know" reads hit the database.
+  const empty = { select: () => empty, eq: () => empty, then: (resolve: (v: unknown) => unknown) => resolve({ data: [] }) }
+  const db = { from: () => empty } as unknown as SupabaseClient
+  const realFetch = globalThis.fetch
+  const realThrottle = lumaConfig.throttle
+  lumaConfig.throttle = () => Promise.resolve()
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    await new Promise(resolve => setTimeout(resolve, 100))
+    return Response.json({ entries: [], has_more: false })
+  }
+  try {
+    // The first city takes longer than the budget: the other two are left for next week.
+    const stats = await discover(db, Date.now() + 50, DISCOVER_PLACES.slice(0, 3))
+    assertEquals([stats.places, stats.partial, calls], [1, 2, 1])
+    const none = await discover(db, Date.now() - 1)
+    assertEquals([none.places, none.partial], [0, DISCOVER_PLACES.length])
+  } finally {
+    globalThis.fetch = realFetch
+    lumaConfig.throttle = realThrottle
+  }
 })

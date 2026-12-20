@@ -3,26 +3,30 @@ import { errorText } from '../../lib/dbError'
 import { supabase } from '../../lib/supabase'
 import { addUrl } from '../../features/sources/api'
 import { SourceManager } from '../../features/sources/SourceManager'
+import { type Topic, topicOf, topicPercent } from '../../features/sources/topic'
 import { formatDate, useAdmin, type Org } from './context'
-import { Empty, SectionHead } from './shared'
+import { DangerZone, Empty, SectionHead } from './shared'
 
 type Suggestion = {
   id: string; kind: 'luma_calendar' | 'luma_event'; external_id: string; url: string; name: string
   city: string | null; starts_on: string | null; found_via: string
   tech_score: number | null; classification: { provider?: string; model?: string } | null
+  /** Lo que el descubrimiento vio (SuggestionDetails en supabase/functions/_shared/topics.ts). */
+  details: { calendar?: { name: string; description?: string | null; personal?: boolean } | null; hosts?: string[]; events?: string[] } | null
 }
 
-type Topic = 'tech' | 'not_tech' | 'unsure' | 'none'
 type Filter = 'all' | Topic
 
 const filterLabels: Record<Filter, string> = { all: 'Todas', tech: 'Tech', unsure: 'Dudosas', not_tech: 'No tech', none: 'Sin clasificar' }
 
-/** Same rule as topicOf() in supabase/functions/_shared/topics.ts. */
-function topicOf(score: number | null, threshold: number): Topic {
-  if (score === null) return 'none'
-  if (score >= threshold) return 'tech'
-  if (score <= 1 - threshold) return 'not_tech'
-  return 'unsure'
+/** Descripción del calendario, anfitriones y próximos eventos, en una línea. */
+function context(details: Suggestion['details']) {
+  const parts: string[] = []
+  const description = details?.calendar && !details.calendar.personal ? details.calendar.description?.trim() : ''
+  if (description) parts.push(description)
+  if (details?.hosts?.length) parts.push(`Anfitriones: ${details.hosts.join(', ')}`)
+  if (details?.events?.length) parts.push(`Próximos: ${details.events.join(' · ')}`)
+  return parts.join(' — ')
 }
 
 const topicTag: Record<Exclude<Topic, 'none'>, string> = { tech: 'Tech', unsure: 'Dudosa', not_tech: 'No tech' }
@@ -44,7 +48,7 @@ export function SourcesSection() {
     const [orgResult, suggestionResult, thresholdResult] = await Promise.all([
       client.from('orgs').select('id, name, logo').order('name'),
       client.from('import_suggestions')
-        .select('id, kind, external_id, url, name, city, starts_on, found_via, tech_score, classification')
+        .select('id, kind, external_id, url, name, city, starts_on, found_via, tech_score, classification, details')
         .eq('status', 'pending').order('created_at', { ascending: false }).limit(500),
       client.from('app_settings').select('value').eq('key', 'classifier_threshold').maybeSingle(),
     ])
@@ -94,15 +98,16 @@ export function SourcesSection() {
             ))}
           </div>
           {counts.not_tech > 0 && (
-            <button type="button" className="adm-link" disabled={busy}
-              onClick={() => void change(async () => {
+            <DangerZone key={counts.not_tech} id={String(counts.not_tech)} label={`Descartar las ${counts.not_tech} no tech`}
+              consequence={`Las ${counts.not_tech} sugerencias que el clasificador da como no tech pasan a descartadas. Una sugerencia descartada no vuelve a aparecer en el descubrimiento y no se puede recuperar desde aquí.`}
+              onConfirm={() => void change(async () => {
                 const ids = (suggestions ?? []).filter(s => topicOf(s.tech_score, threshold) === 'not_tech').map(s => s.id)
                 for (let i = 0; i < ids.length; i += 100) {
                   const { error } = await supabase!.from('import_suggestions').update({ status: 'dismissed' })
                     .in('id', ids.slice(i, i + 100)).eq('status', 'pending')
                   if (error) throw error
                 }
-              }, `${counts.not_tech} sugerencias no tech descartadas.`)}>Descartar las {counts.not_tech} no tech</button>
+              }, `${counts.not_tech} sugerencias no tech descartadas.`)} />
           )}
         </div>
       )}
@@ -112,6 +117,8 @@ export function SourcesSection() {
         <ul className="adm-ledger">
           {visible.map(s => {
             const topic = topicOf(s.tech_score, threshold)
+            const percent = s.tech_score === null ? null : topicPercent(s.tech_score, threshold)
+            const about = context(s.details)
             return (
             <li key={s.id}>
               <div className="adm-row adm-row-static">
@@ -119,11 +126,12 @@ export function SourcesSection() {
                 <span className="adm-row-main">
                   <strong><a href={s.url} target="_blank" rel="noopener noreferrer">{s.name}</a></strong>
                   <small>{s.city ?? 'Sin ciudad'} · {s.found_via.startsWith('discover:') ? `descubrimiento de Luma (${s.found_via.slice(9)})` : s.found_via}</small>
+                  {about && <small className="adm-suggest-context" title={about}>{about}</small>}
                 </span>
                 {topic !== 'none' && (
                   <span className={`adm-tag${topic === 'tech' ? '' : ' adm-tag-ban'}`}
-                    title={`${Math.round(s.tech_score! * 100)} % tech según ${s.classification?.model ?? s.classification?.provider ?? 'el clasificador'}`}>
-                    {topicTag[topic]} {Math.round(s.tech_score! * 100)} %
+                    title={`${percent} % tech según ${s.classification?.model ?? s.classification?.provider ?? 'el clasificador'}`}>
+                    {topicTag[topic]} {percent} %
                   </span>
                 )}
                 <span className="adm-suggest-actions">

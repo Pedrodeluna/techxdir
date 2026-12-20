@@ -231,6 +231,7 @@ button.adm-row:hover .adm-row-cue { text-decoration-color: var(--ink); }
 .adm-row-static { cursor: default; }
 .adm-run-error { display: block; color: var(--danger, #b42318); }
 .adm-row-main a { color: inherit; text-decoration: none; }
+.adm-row-main small.adm-suggest-context { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-width: 72ch; font-size: 12px; line-height: 1.45; white-space: normal; }
 .adm-suggest-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .adm-suggest-actions select { max-width: 220px; padding: 6px 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; font: inherit; font-size: 13px; }
 .adm-review { display: grid; gap: 16px; margin-bottom: 24px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; }

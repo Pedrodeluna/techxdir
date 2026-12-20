@@ -332,8 +332,9 @@ export function suggestionsFrom(
  * Weekly discovery around the main Spanish cities. Only creates suggestions;
  * one seen again keeps its status and data, so a dismissed one never comes back.
  */
-export async function discover(db: SupabaseClient, deadline: number) {
-  const stats = { listed: 0, suggested: 0, abroad: 0, errors: [] as string[] }
+export async function discover(db: SupabaseClient, deadline: number, places = DISCOVER_PLACES) {
+  // places: cities read; partial: cities left unread by the deadline.
+  const stats = { places: 0, partial: 0, listed: 0, suggested: 0, abroad: 0, errors: [] as string[] }
   const [{ data: sources }, { data: known }] = await Promise.all([
     db.from('event_sources').select('external_id').eq('kind', 'luma_calendar'),
     db.from('events').select('external_id').eq('external_kind', 'luma'),
@@ -344,11 +345,15 @@ export async function discover(db: SupabaseClient, deadline: number) {
   }
 
   const listings: { city: string; entries: LumaEntry[] }[] = []
-  for (const place of DISCOVER_PLACES) {
-    if (Date.now() > deadline) break
+  for (const [i, place] of places.entries()) {
+    if (Date.now() > deadline) {
+      stats.partial = places.length - i
+      break
+    }
     try {
       const { entries } = await discoverEvents(place, { deadline })
       listings.push({ city: place.city, entries })
+      stats.places++
       stats.listed += entries.length
     } catch (error) {
       stats.errors.push(`${place.city}: ${error instanceof Error ? error.message : error}`)

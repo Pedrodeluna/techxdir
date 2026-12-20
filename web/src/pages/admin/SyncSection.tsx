@@ -16,7 +16,8 @@ const JOBS: Record<string, string> = { sources: 'Fuentes', discover: 'Descubrimi
 
 const STATS: Record<string, string> = {
   sources: 'fuentes', created: 'nuevos', updated: 'actualizados', canceled: 'cancelados', pending: 'pendientes',
-  partial: 'parciales', listed: 'listados', suggested: 'sugerencias', events: 'eventos', stored: 'invitados',
+  places: 'ciudades leídas', partial: 'sin terminar por tiempo', listed: 'listados', suggested: 'sugerencias',
+  events: 'eventos', stored: 'invitados',
   linked: 'cruzados', frozen: 'congelados', people_deleted: 'personas borradas', runs_deleted: 'ejecuciones borradas',
   abroad: 'fuera de España', classified: 'clasificadas', tech: 'tech', not_tech: 'no tech', unsure: 'dudosas',
 }
@@ -38,9 +39,11 @@ function summary(stats: Record<string, unknown>) {
 function ClassifierSettings({ value, busy, onSave }: { value: Classifier; busy: boolean; onSave: (next: Classifier) => void }) {
   const [model, setModel] = useState(value.model)
   const [threshold, setThreshold] = useState(String(Math.round(value.threshold * 100)))
+  // Whole percentages only: 85.5 would be saved as 0.855 and shown back as 86.
   const percent = Number(threshold)
-  const valid = model.trim() !== '' && percent > 50 && percent < 100
-  const dirty = model.trim() !== value.model || percent / 100 !== value.threshold
+  const valid = model.trim() !== '' && Number.isInteger(percent) && percent > 50 && percent < 100
+  const stored = Math.round(value.threshold * 100)
+  const dirty = model.trim() !== value.model || percent !== stored
   return (
     <div className="adm-switches">
       <label><input type="checkbox" checked={value.enabled} disabled={busy} onChange={() => onSave({ ...value, enabled: !value.enabled })} /> Clasificar las sugerencias (tech o no)</label>
@@ -49,12 +52,12 @@ function ClassifierSettings({ value, busy, onSave }: { value: Classifier; busy: 
           {Object.entries(PROVIDERS).map(([id, p]) => <option key={id} value={id}>{p.label}</option>)}
         </select>
       </label>
-      <label>Modelo <input value={model} onChange={event => setModel(event.target.value)} /></label>
-      <label>Tech desde <input type="number" min={51} max={99} value={threshold} onChange={event => setThreshold(event.target.value)} /> %</label>
+      <label>Modelo <input value={model} disabled={busy} onChange={event => setModel(event.target.value)} /></label>
+      <label>Tech desde <input type="number" min={51} max={99} step={1} value={threshold} disabled={busy} onChange={event => setThreshold(event.target.value)} /> %</label>
       {dirty && <button type="button" className="adm-pill adm-pill-quiet" disabled={busy || !valid}
         onClick={() => onSave({ ...value, model: model.trim(), threshold: percent / 100 })}>Guardar</button>}
       <p className="adm-note">
-        No tech hasta el {100 - (valid ? percent : Math.round(value.threshold * 100))} %; entre medias, dudosa. Solo clasifica: aceptar y descartar
+        No tech hasta el {100 - (valid ? percent : stored)} %; entre medias, dudosa. Solo clasifica: aceptar y descartar
         sigue siendo tuyo. Necesita {PROVIDERS[value.provider]?.secret ?? 'los secretos del proveedor'} en las Edge Functions.
       </p>
     </div>
@@ -123,7 +126,7 @@ export function SyncSection() {
             <button type="button" className="adm-pill adm-pill-quiet" disabled={busy} onClick={() => launch('sync-guests', {}, 'Asistentes')}>Leer asistentes</button>
             <button type="button" className="adm-pill adm-pill-quiet" disabled={busy} onClick={() => launch('sync-sources', { job: 'discover' }, 'Descubrimiento')}>Descubrir</button>
           </div>
-          <p className="adm-note">Se ejecutan solas: fuentes cada día a las 06:00, asistentes cada hora y descubrimiento (32 ciudades de España) los lunes.</p>
+          <p className="adm-note">Se ejecutan solas: fuentes cada día a las 06:00, asistentes cada hora, descubrimiento (32 ciudades de España) los lunes y, con el clasificador encendido, clasificación de las pendientes cada día a las 06:45.</p>
         </section>
 
         <section>
