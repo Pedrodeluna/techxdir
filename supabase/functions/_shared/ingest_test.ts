@@ -64,7 +64,10 @@ Deno.test('normalizes the smaller discovery cities', () => {
 
 Deno.test('discovery says how many cities it read and how many the deadline left out', async () => {
   // No suggestions are found, so only the two "what do we know" reads hit the database.
-  const empty = { select: () => empty, eq: () => empty, then: (resolve: (v: unknown) => unknown) => resolve({ data: [] }) }
+  const empty = {
+    select: () => empty, eq: () => empty, order: () => empty, limit: () => empty,
+    then: (resolve: (v: unknown) => unknown) => resolve({ data: [] }),
+  }
   const db = { from: () => empty } as unknown as SupabaseClient
   const realFetch = globalThis.fetch
   const realThrottle = lumaConfig.throttle
@@ -77,9 +80,9 @@ Deno.test('discovery says how many cities it read and how many the deadline left
   }
   try {
     // The first city takes longer than the budget: the other two are left for next week.
-    const stats = await discover(db, Date.now() + 50, DISCOVER_PLACES.slice(0, 3))
+    const stats = await discover(db, Date.now() + 50, DISCOVER_PLACES.slice(0, 3), [])
     assertEquals([stats.places, stats.partial, calls], [1, 2, 1])
-    const none = await discover(db, Date.now() - 1)
+    const none = await discover(db, Date.now() - 1, DISCOVER_PLACES, [])
     assertEquals([none.places, none.partial], [0, DISCOVER_PLACES.length])
   } finally {
     globalThis.fetch = realFetch

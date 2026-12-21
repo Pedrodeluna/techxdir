@@ -2,6 +2,15 @@
 // ingest_* SQL functions. Each run stops when its time budget runs out and
 // leaves the rest for the next one.
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2'
+import {
+  DEFAULT_AGGREGATORS,
+  type DiscoveryAggregator,
+  eventFingerprint,
+  filterKnownSuggestions,
+  type KnownEvents,
+  normalizeEventUrl,
+  type SuggestionRow,
+} from './aggregators.ts'
 import { cityFromText, normalizeCity } from './cities.ts'
 import { type IcalEvent, parseIcal } from './ical.ts'
 import { readItnigCalendar } from './itnig.ts'
@@ -35,7 +44,7 @@ export type Source = {
 
 /** The payload of public.ingest_event(). */
 export type EventPayload = {
-  external_kind: 'luma' | 'meetup' | 'itnig'
+  external_kind: 'luma' | 'meetup' | 'itnig' | 'techconf' | 'gdg'
   external_id: string
   name: string
   starts_at: string
@@ -263,17 +272,6 @@ async function refreshLooseEvents(db: SupabaseClient, stats: SyncStats, deadline
   }
 }
 
-type SuggestionRow = {
-  kind: 'luma_calendar' | 'luma_event'
-  external_id: string
-  url: string
-  name: string
-  city: string | null
-  starts_on: string | null
-  found_via: string
-  details: SuggestionDetails
-}
-
 const addUnique = (list: string[], value: string | null | undefined, max: number) => {
   const clean = value?.trim()
   if (clean && list.length < max && !list.includes(clean)) list.push(clean)
@@ -329,19 +327,51 @@ export function suggestionsFrom(
 }
 
 /**
- * Weekly discovery around the main Spanish cities. Only creates suggestions;
- * one seen again keeps its status and data, so a dismissed one never comes back.
+ * Weekly discovery around the main Spanish cities plus Spanish tech aggregators
+ * (TechConf, GDG). Only creates suggestions; one seen again keeps its status
+ * and data, so a dismissed one never comes back.
  */
-export async function discover(db: SupabaseClient, deadline: number, places = DISCOVER_PLACES) {
+export async function discover(
+  db: SupabaseClient,
+  deadline: number,
+  places = DISCOVER_PLACES,
+  aggregators: DiscoveryAggregator[] = DEFAULT_AGGREGATORS,
+) {
   // places: cities read; partial: cities left unread by the deadline.
   const stats = { places: 0, partial: 0, listed: 0, suggested: 0, abroad: 0, errors: [] as string[] }
   const [{ data: sources }, { data: known }] = await Promise.all([
     db.from('event_sources').select('external_id').eq('kind', 'luma_calendar'),
-    db.from('events').select('external_id').eq('external_kind', 'luma'),
+    db.from('events').select('external_kind, external_id, url, name, city, starts_on')
+      .order('starts_on', { ascending: false }).limit(1000),
   ])
+  const knownRows = (known ?? []) as {
+    external_kind?: string | null; external_id?: string | null
+    url?: string | null; name?: string | null; city?: string | null; starts_on?: string | null
+  }[]
   const knownSets = {
     calendars: new Set((sources ?? []).map(s => s.external_id as string)),
-    events: new Set((known ?? []).map(e => e.external_id as string)),
+    events: new Set(knownRows.filter(e => e.external_kind === 'luma' && e.external_id).map(e => e.external_id!)),
+  }
+  const knownCatalog: KnownEvents = {
+    externalIds: new Set(knownRows.filter(e => e.external_id).map(e => e.external_id!)),
+    urls: new Set(knownRows.map(e => normalizeEventUrl(e.url)).filter((u): u is string => Boolean(u))),
+    fingerprints: new Set(knownRows
+      .map(e => eventFingerprint(e.starts_on, e.city, e.name ?? ''))
+      .filter((fp): fp is string => Boolean(fp))),
+  }
+
+  // Fast aggregator feeds run before the 32-city Luma sweep so they always
+  // finish even when Luma runs close to the time budget.
+  const aggregatorRows: SuggestionRow[] = []
+  for (const aggregator of aggregators) {
+    if (Date.now() > deadline) break
+    try {
+      const found = await aggregator.read({ deadline })
+      stats.listed += found.length
+      aggregatorRows.push(...filterKnownSuggestions(found, knownCatalog))
+    } catch (error) {
+      stats.errors.push(`${aggregator.name}: ${error instanceof Error ? error.message : error}`)
+    }
   }
 
   const listings: { city: string; entries: LumaEntry[] }[] = []
@@ -360,8 +390,26 @@ export async function discover(db: SupabaseClient, deadline: number, places = DI
     }
   }
 
-  const { rows, abroad } = suggestionsFrom(listings, knownSets)
+  const { rows: lumaRows, abroad } = suggestionsFrom(listings, knownSets)
+  const filteredLumaRows = lumaRows.filter(row => row.kind === 'luma_calendar' || filterKnownSuggestions([row], knownCatalog).length === 1)
   stats.abroad = abroad
+  // Deduplicate across sources by external_id and by URL/fingerprint (e.g.
+  // CodeRioja appearing in both TechConf and GDG: first source wins).
+  const byId = new Map<string, SuggestionRow>()
+  const seenUrls = new Set<string>()
+  const seenFps = new Set<string>()
+  for (const row of [...aggregatorRows, ...filteredLumaRows]) {
+    if (byId.has(row.external_id)) continue
+    if (row.kind !== 'luma_calendar') {
+      const url = normalizeEventUrl(row.url)
+      const fp = eventFingerprint(row.starts_on, row.city, row.name)
+      if ((url && seenUrls.has(url)) || (fp && seenFps.has(fp))) continue
+      if (url) seenUrls.add(url)
+      if (fp) seenFps.add(fp)
+    }
+    byId.set(row.external_id, row)
+  }
+  const rows = [...byId.values()]
   for (let i = 0; i < rows.length; i += 100) {
     const chunk = rows.slice(i, i + 100)
     const { data: seen, error: seenError } = await db.from('import_suggestions').select('external_id, status, details')

@@ -235,3 +235,10 @@ atómica, tanto con una transacción externa como sin ella. No se cambia el
 historial de migraciones ni se marca manualmente como aplicada.
 La regresión ejecuta el archivo sin forzar transacciones y comprueba además que
 un error posterior a la creación de organizaciones deshace toda la operación.
+
+## Agregadores en descubrimiento y catálogo 2027 · 21 de diciembre de 2026
+
+- **Agregadores automáticos en `discover()` (`_shared/aggregators.ts`):** antes de recorrer las 32 ciudades de Luma, el descubrimiento lee `https://www.techconf.es/events.json` (OpenTechEvents 0.6.0, CC-BY-4.0) y `https://gdg.community.dev/api/event/?status=Live&page_size=500` (filtrado a capítulos con `country = 'ES'`). Los resultados que no existen aún en `events` (por identidad externa, URL normalizada o fecha+ciudad+nombre) entran en `import_suggestions` (`techconf_event` / `gdg_event`) y se aceptan desde `/admin/fuentes` a través de `add-url` (`suggestion_id`), entrando como borrador.
+- **Agregadores descartados en esta fase:** `radartech.es` no expone API ni feed público (JSON/iCal/RSS); `confs.tech` (`conferences/2027/*.json`) presentaba casi solo ruido para España en 2027.
+- **Catálogo verificado de 2027 (`supabase/migrations/20261221130000_2027_public_events.sql`):** 27 eventos confirmados en España (15 de TechConf, 1 de GDG Madrid y 11 verificados directamente en sus webs oficiales: Barcelona Hackathon, HackOn, 4YFN · MWC, using std::cpp, KubeCon Europe, Spring I/O, WordCamp Europe, DES Málaga, DevBcn, AI Summit Barcelona y VDS). La migración es atómica, solo de inserción y reutiliza las organizaciones existentes.
+- **Prueba:** `python3 scripts/test-aggregators-and-2027-migration.py` y `cd supabase/functions && deno task test`.

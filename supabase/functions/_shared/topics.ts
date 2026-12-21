@@ -12,10 +12,16 @@ export type SuggestionDetails = {
   /** Names of upcoming events of a calendar, as seen in the same run. */
   events?: string[]
   country?: string | null
+  /** Optional fields populated by non-Luma aggregators (TechConf, GDG). */
+  description?: string | null
+  tags?: string[]
+  starts_at?: string | null
+  ends_at?: string | null
+  ends_on?: string | null
 }
 
 export type Subject = {
-  kind: 'luma_calendar' | 'luma_event'
+  kind: 'luma_calendar' | 'luma_event' | 'techconf_event' | 'gdg_event'
   name: string
   city: string | null
   starts_on: string | null
@@ -106,6 +112,8 @@ export function subjectState(subject: Subject) {
       : null,
     hosts: (d.hosts ?? []).slice(0, 5).map(name => clip(name, 80)),
     upcoming_events: (d.events ?? []).slice(0, 8).map(name => clip(name, 120)),
+    ...(d.description ? { description: clip(d.description, 600) } : {}),
+    ...(d.tags?.length ? { tags: d.tags.slice(0, 8).map(tag => clip(tag, 40)) } : {}),
   }
 }
 

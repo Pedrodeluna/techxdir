@@ -21,7 +21,9 @@ export async function callFunction<T>(name: 'add-url' | 'sync-sources' | 'sync-g
   return data as T
 }
 
-export type AddUrlInput = { url: string; org_id?: string; new_org?: string; country_filter?: 'ES' | null }
+export type AddUrlInput =
+  | { url: string; org_id?: string; new_org?: string; country_filter?: 'ES' | null }
+  | { suggestion_id: string; org_id?: string; new_org?: string }
 export type AddUrlResult =
   | { kind: 'source'; source: SourceRow; stats: { created: number; updated: number; errors: string[] } }
   | { kind: 'event'; event: { id: string; status: string } }

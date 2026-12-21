@@ -126,7 +126,7 @@ export function SyncSection() {
             <button type="button" className="adm-pill adm-pill-quiet" disabled={busy} onClick={() => launch('sync-guests', {}, 'Asistentes')}>Leer asistentes</button>
             <button type="button" className="adm-pill adm-pill-quiet" disabled={busy} onClick={() => launch('sync-sources', { job: 'discover' }, 'Descubrimiento')}>Descubrir</button>
           </div>
-          <p className="adm-note">Se ejecutan solas: fuentes cada día a las 06:00, asistentes cada hora, descubrimiento (32 ciudades de España) los lunes y, con el clasificador encendido, clasificación de las pendientes cada día a las 06:45.</p>
+          <p className="adm-note">Se ejecutan solas: fuentes cada día a las 06:00, asistentes cada hora, descubrimiento (32 ciudades de España, TechConf y GDG) los lunes y, con el clasificador encendido, clasificación de las pendientes cada día a las 06:45.</p>
         </section>
 
         <section>

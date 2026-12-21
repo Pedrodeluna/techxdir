@@ -8,25 +8,47 @@ import { formatDate, useAdmin, type Org } from './context'
 import { DangerZone, Empty, SectionHead } from './shared'
 
 type Suggestion = {
-  id: string; kind: 'luma_calendar' | 'luma_event'; external_id: string; url: string; name: string
+  id: string; kind: 'luma_calendar' | 'luma_event' | 'techconf_event' | 'gdg_event'; external_id: string; url: string; name: string
   city: string | null; starts_on: string | null; found_via: string
   tech_score: number | null; classification: { provider?: string; model?: string } | null
   /** Lo que el descubrimiento vio (SuggestionDetails en supabase/functions/_shared/topics.ts). */
-  details: { calendar?: { name: string; description?: string | null; personal?: boolean } | null; hosts?: string[]; events?: string[] } | null
+  details: {
+    calendar?: { name: string; description?: string | null; personal?: boolean } | null
+    hosts?: string[]
+    events?: string[]
+    description?: string | null
+    tags?: string[]
+  } | null
 }
 
 type Filter = 'all' | Topic
 
 const filterLabels: Record<Filter, string> = { all: 'Todas', tech: 'Tech', unsure: 'Dudosas', not_tech: 'No tech', none: 'Sin clasificar' }
 
-/** Descripción del calendario, anfitriones y próximos eventos, en una línea. */
+/** Descripción, anfitriones, próximos eventos y etiquetas, en una línea. */
 function context(details: Suggestion['details']) {
   const parts: string[] = []
-  const description = details?.calendar && !details.calendar.personal ? details.calendar.description?.trim() : ''
+  const description = (details?.calendar && !details.calendar.personal ? details.calendar.description?.trim() : '')
+    || details?.description?.trim() || ''
   if (description) parts.push(description)
   if (details?.hosts?.length) parts.push(`Anfitriones: ${details.hosts.join(', ')}`)
   if (details?.events?.length) parts.push(`Próximos: ${details.events.join(' · ')}`)
+  if (details?.tags?.length) parts.push(details.tags.join(' · '))
   return parts.join(' — ')
+}
+
+function sourceLabel(foundVia: string): string {
+  if (foundVia === 'discover:techconf') return 'TechConf'
+  if (foundVia === 'discover:gdg') return 'GDG España'
+  if (foundVia.startsWith('discover:')) return `descubrimiento de Luma (${foundVia.slice(9)})`
+  return foundVia
+}
+
+function suggestedOrgName(s: Suggestion): string | null {
+  if (s.kind === 'luma_calendar') return s.name
+  if (s.kind === 'gdg_event') return s.details?.calendar?.name?.trim() || 'GDG España'
+  if (s.kind === 'techconf_event') return s.name.replace(/\s+\b20\d{2}\b$/, '').trim() || s.name
+  return null
 }
 
 const topicTag: Record<Exclude<Topic, 'none'>, string> = { tech: 'Tech', unsure: 'Dudosa', not_tech: 'No tech' }
@@ -77,8 +99,14 @@ export function SourcesSection() {
   useEffect(() => { void Promise.resolve().then(reload).catch(err => setLoadError(errorText(err))) }, [reload])
 
   const change = (action: () => Promise<void>, success: string) => run(async () => { await action(); await reload(); setRound(r => r + 1) }, success)
-  // '' = crear una organización con el nombre del calendario
-  const targetOf = (s: Suggestion) => targets[s.id] ?? (s.kind === 'luma_calendar' ? '' : orgs[0]?.id ?? '')
+  const orgByName = useMemo(() => new Map(orgs.map(org => [org.name.trim().toLowerCase(), org.id])), [orgs])
+  // '' = crear una organización nueva con el nombre sugerido
+  const targetOf = (s: Suggestion) => {
+    if (targets[s.id] !== undefined) return targets[s.id]
+    const proposed = suggestedOrgName(s)
+    if (proposed) return orgByName.get(proposed.toLowerCase()) ?? ''
+    return orgs[0]?.id ?? ''
+  }
 
   return (
     <>
@@ -87,7 +115,7 @@ export function SourcesSection() {
       {orgs.length > 0 && <SourceManager key={round} orgs={orgs} admin busy={busy} run={change} />}
 
       <h2 className="adm-subhead">Sugerencias del descubrimiento</h2>
-      <p className="adm-note">Calendarios y eventos de Luma en España que aún no seguimos. Nada se importa hasta que lo aceptas. Si el clasificador está encendido (Sincronización), cada sugerencia indica si es tech.</p>
+      <p className="adm-note">Calendarios y eventos de Luma, TechConf y GDG en España que aún no seguimos. Nada se importa hasta que lo aceptas. Si el clasificador está encendido (Sincronización), cada sugerencia indica si es tech.</p>
       {!!suggestions?.length && (
         <div className="adm-filters">
           <div className="adm-segmented" role="group" aria-label="Tema">
@@ -119,13 +147,15 @@ export function SourcesSection() {
             const topic = topicOf(s.tech_score, threshold)
             const percent = s.tech_score === null ? null : topicPercent(s.tech_score, threshold)
             const about = context(s.details)
+            const proposedOrg = suggestedOrgName(s)
+            const isAggregatorEvent = s.kind === 'techconf_event' || s.kind === 'gdg_event'
             return (
             <li key={s.id}>
               <div className="adm-row adm-row-static">
                 <span className="adm-date">{s.kind === 'luma_calendar' ? 'Calendario' : s.starts_on ? formatDate(s.starts_on) : 'Evento'}</span>
                 <span className="adm-row-main">
                   <strong><a href={s.url} target="_blank" rel="noopener noreferrer">{s.name}</a></strong>
-                  <small>{s.city ?? 'Sin ciudad'} · {s.found_via.startsWith('discover:') ? `descubrimiento de Luma (${s.found_via.slice(9)})` : s.found_via}</small>
+                  <small>{s.city ?? 'Sin ciudad'} · {sourceLabel(s.found_via)}</small>
                   {about && <small className="adm-suggest-context" title={about}>{about}</small>}
                 </span>
                 {topic !== 'none' && (
@@ -136,13 +166,17 @@ export function SourcesSection() {
                 )}
                 <span className="adm-suggest-actions">
                   <select aria-label="Organización" value={targetOf(s)} onChange={event => setTargets(t => ({ ...t, [s.id]: event.target.value }))}>
-                    {s.kind === 'luma_calendar' && <option value="">Nueva: {s.name}</option>}
+                    {proposedOrg && <option value="">Nueva: {proposedOrg}</option>}
                     {orgs.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}
                   </select>
                   <button type="button" className="adm-pill adm-pill-quiet" disabled={busy}
                     onClick={() => void change(async () => {
                       const org = targetOf(s)
-                      await addUrl(org ? { url: s.url, org_id: org } : { url: s.url, new_org: s.name })
+                      if (isAggregatorEvent) {
+                        await addUrl(org ? { suggestion_id: s.id, org_id: org } : { suggestion_id: s.id, new_org: proposedOrg ?? s.name })
+                      } else {
+                        await addUrl(org ? { url: s.url, org_id: org } : { url: s.url, new_org: s.name })
+                      }
                     }, s.kind === 'luma_calendar' ? 'Calendario añadido como fuente.' : 'Evento importado como borrador.')}>Aceptar</button>
                   <button type="button" className="adm-link" disabled={busy}
                     onClick={() => void change(async () => {
